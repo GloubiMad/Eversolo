@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0
+
+- Expose the settings tree the device describes (Audio, Playback, Display, General), disabled by default. Factory reset is never requested.
+- Allow -35 dB on the analog outputs, and -25 dB only after a request and two confirmations. Never above -25 dB. Volume passthrough cannot be turned on.
+- Name the track a streaming app plays instead of the stale local one, with its cover.
+- Send repeat and shuffle as `loop`, and audio switches as 1/0.
+
 ## 1.0.5b3
 
 - Count a device status of 403 as a handler that exists, alongside 805, and print the device's own message with it. A run reported only the 805s, which hid `addLocalSongsToPlayQueue` — a handler known to exist — behind a refusal.

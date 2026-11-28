@@ -44,7 +44,7 @@ def test_manifest_is_modern_and_pinned() -> None:
     # Home Assistant depends on wakeonlan itself, and hassfest rejects pinning
     # one of its packages: a floor lets the integration follow its updates.
     assert manifest["requirements"] == ["wakeonlan>=3.3.0"]
-    assert manifest["documentation"] == "https://github.com/TheFab21/Eversolo"
+    assert manifest["documentation"] == "https://github.com/GloubiMad/Eversolo"
     assert manifest["zeroconf"] == ["_eversolo._tcp.local."]
 
 

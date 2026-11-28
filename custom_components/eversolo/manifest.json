@@ -2,24 +2,23 @@
   "domain": "eversolo",
   "name": "Eversolo",
   "codeowners": [
-    "@TheFab21",
-    "@hchris1"
+    "@GloubiMad"
   ],
   "config_flow": true,
   "dependencies": [
     "ssdp"
   ],
-  "documentation": "https://github.com/TheFab21/Eversolo",
+  "documentation": "https://github.com/GloubiMad/Eversolo",
   "integration_type": "device",
   "iot_class": "local_polling",
-  "issue_tracker": "https://github.com/TheFab21/Eversolo/issues",
+  "issue_tracker": "https://github.com/GloubiMad/Eversolo/issues",
   "loggers": [
     "custom_components.eversolo"
   ],
   "requirements": [
     "wakeonlan>=3.3.0"
   ],
-  "version": "1.2.6",
+  "version": "1.3.0",
   "zeroconf": [
     "_eversolo._tcp.local."
   ]

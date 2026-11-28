@@ -6,7 +6,9 @@
 
 A local-first Home Assistant integration for Eversolo streamers, DACs, transports, and amplifiers.
 
-This fork modernizes the original [hchris1/Eversolo](https://github.com/hchris1/Eversolo) project with a richer media player, capability-driven controls, lower API load, diagnostics, discovery, translations, and local-library browsing.
+This is the GloubiMad fork of [TheFab21/Eversolo](https://github.com/TheFab21/Eversolo). It adds the whole device settings tree and an analog volume lock (-35 dB, or -25 dB after a double confirmation).
+
+TheFab21's fork modernizes the original [hchris1/Eversolo](https://github.com/hchris1/Eversolo) project with a richer media player, capability-driven controls, lower API load, diagnostics, discovery, translations, and local-library browsing.
 
 ## Highlights
 
@@ -57,7 +59,7 @@ The Eversolo API is unencrypted and normally unauthenticated. Do not expose port
 ### HACS
 
 1. Open HACS.
-2. Add https://github.com/TheFab21/Eversolo as a custom integration repository.
+2. Add https://github.com/GloubiMad/Eversolo as a custom integration repository.
 3. Install **Eversolo Integration**.
 4. Restart Home Assistant.
 5. Open **Settings → Devices & services → Add integration → Eversolo**.
