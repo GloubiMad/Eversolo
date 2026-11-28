@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1
+
+- Show the application the device is playing in the music application list, instead of only the last one launched from Home Assistant.
+
 ## 1.3.0
 
 - Expose the settings tree the device describes (Audio, Playback, Display, General), disabled by default. Factory reset is never requested.

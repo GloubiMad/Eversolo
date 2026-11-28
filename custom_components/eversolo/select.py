@@ -213,7 +213,6 @@ class EversoloStreamingAppSelect(EversoloEntity, SelectEntity):
         """Initialize the application launcher."""
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.config_entry.entry_id}_streaming_app"
-        self._attr_current_option = None
 
     @property
     def _apps(self) -> list[dict[str, Any]]:
@@ -234,13 +233,27 @@ class EversoloStreamingAppSelect(EversoloEntity, SelectEntity):
         """Return friendly application names."""
         return [str(app["label"]) for app in self._apps]
 
+    @property
+    def current_option(self) -> str | None:
+        """Return the application the device says is playing.
+
+        Nothing is selected on sources that belong to no listed application,
+        such as Bluetooth or an external input.
+        """
+        playback = self.coordinator.data.get("music_control_state") or {}
+        info = playback.get("everSoloPlayInfo") or {}
+        package = info.get("playTypePackageName")
+        return next(
+            (str(app["label"]) for app in self._apps if app["packageName"] == package),
+            None,
+        )
+
     async def async_select_option(self, option: str) -> None:
         """Launch the selected application."""
         for app in self._apps:
             if app["label"] != option:
                 continue
             await self.coordinator.client.async_open_app(str(app["packageName"]))
-            self._attr_current_option = option
-            self.async_write_ha_state()
+            await self.coordinator.async_request_refresh()
             return
         raise HomeAssistantError(f"Eversolo application {option!r} is unavailable")
