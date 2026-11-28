@@ -7,6 +7,7 @@ from functools import partial
 import time
 from typing import Any
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, CONF_URL
 from homeassistant.core import HomeAssistant, callback
@@ -48,6 +49,22 @@ from .const import (
 from .dlna import RENDERER_SEARCH_TARGETS
 
 DLNA_DMR_DOMAIN = "dlna_dmr"
+
+# Title and message of the notification, by Home Assistant language.
+UNLOCK_NOTICE = {
+    "en": (
+        "Eversolo: volume above {normal:g} dB",
+        "The volume stays at {normal:g} dB. To allow up to {higher:g} dB, press "
+        "confirmation 1 then confirmation 2 on the device page, each within "
+        "{seconds} seconds.",
+    ),
+    "fr": (
+        "Eversolo : volume au-dessus de {normal:g} dB",
+        "Le volume reste à {normal:g} dB. Pour autoriser jusqu’à {higher:g} dB, "
+        "appuyez sur Confirmation 1 puis Confirmation 2 sur la page de "
+        "l’appareil, en moins de {seconds} secondes à chaque fois.",
+    ),
+}
 
 
 class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -255,6 +272,8 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cancel_unlock_timeout()
             self._cancel_unlock_timeout = None
         self.unlock_step = step
+        if not step:
+            persistent_notification.async_dismiss(self.hass, self._notice_id)
         if step:
 
             @callback
@@ -266,6 +285,32 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.hass, UNLOCK_CONFIRM_TIMEOUT, expire
             )
         self.async_update_listeners()
+
+    @property
+    def _notice_id(self) -> str:
+        """Return the identifier of the confirmation notification."""
+        return f"{DOMAIN}_{self.config_entry.entry_id}_volume_unlock"
+
+    @callback
+    def async_request_higher_volume(self) -> None:
+        """Start the request when more volume was asked for, and say how."""
+        if self.client.volume_unlocked:
+            return
+        if self.unlock_step == 0:
+            self._set_unlock_step(1)
+        language = self.hass.config.language.split("-")[0]
+        title, message = UNLOCK_NOTICE.get(language, UNLOCK_NOTICE["en"])
+        values = {
+            "normal": XLR_MAX_VOLUME_DB,
+            "higher": XLR_UNLOCKED_VOLUME_DB,
+            "seconds": UNLOCK_CONFIRM_TIMEOUT,
+        }
+        persistent_notification.async_create(
+            self.hass,
+            message.format(**values),
+            title.format(**values),
+            self._notice_id,
+        )
 
     @callback
     def cancel_unlock_request(self) -> None:
@@ -285,12 +330,10 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.client.volume_unlocked = True
         try:
             await self._async_write_volume_limit(XLR_UNLOCKED_VOLUME_DB)
-        except (EversoloApiClientError, HomeAssistantError):
+        except EversoloApiClientError, HomeAssistantError:
             self.client.volume_unlocked = False
             raise
-        LOGGER.warning(
-            "Eversolo volume unlocked up to %s dB", XLR_UNLOCKED_VOLUME_DB
-        )
+        LOGGER.warning("Eversolo volume unlocked up to %s dB", XLR_UNLOCKED_VOLUME_DB)
         await self.async_refresh_settings()
 
     async def async_lock_volume(self) -> None:

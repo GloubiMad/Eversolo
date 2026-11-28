@@ -16,6 +16,7 @@ from .api import EversoloApiClientError
 from .coordinator import EversoloDataUpdateCoordinator
 from .entity import EversoloEntity
 
+
 def audio_settings_of_kind(
     coordinator: EversoloDataUpdateCoordinator, kind: str
 ) -> list[str]:
@@ -41,9 +42,7 @@ def async_add_audio_entities(
     @callback
     def add_new() -> None:
         new = [
-            key
-            for key in audio_settings_of_kind(coordinator, kind)
-            if key not in known
+            key for key in audio_settings_of_kind(coordinator, kind) if key not in known
         ]
         if new:
             known.update(new)

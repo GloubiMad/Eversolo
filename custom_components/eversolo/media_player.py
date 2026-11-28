@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from html import escape
 import json
@@ -35,6 +36,8 @@ from .dlna import EversoloDlnaError, async_play_stream
 from .entity import EversoloEntity
 
 STREAM_URL_SCHEMES = ("http://", "https://")
+# How long the refused level is echoed so that the frontend slider moves back.
+SLIDER_ECHO = 0.5
 
 BASE_FEATURES = (
     MediaPlayerEntityFeature.TURN_OFF
@@ -89,6 +92,7 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
     _attr_name = None
     _attr_media_content_type = MediaType.MUSIC
     _attr_media_image_remotely_accessible = False
+    _refused_level: float | None = None
 
     def __init__(self, coordinator: EversoloDataUpdateCoordinator) -> None:
         """Initialize the media player."""
@@ -151,6 +155,8 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
     @property
     def volume_level(self) -> float | None:
         """Return normalized volume."""
+        if self._refused_level is not None:
+            return self._refused_level
         volume = self._playback.get("volumeData") or {}
         current = volume.get("currenttVolume")
         maximum = volume.get("maxVolume")
@@ -366,14 +372,39 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
             await self.async_turn_on()
 
     async def async_set_volume_level(self, volume: float) -> None:
-        """Set normalized volume."""
-        maximum = int((self._playback.get("volumeData") or {}).get("maxVolume", 200))
+        """Set normalized volume.
+
+        Asking for more than the cap sets the cap, moves the slider back and
+        starts the request for the higher volume.
+        """
+        data = self._playback.get("volumeData") or {}
+        maximum = int(data.get("maxVolume", 200))
         target = round(volume * maximum)
         cap = self.coordinator.client.volume_cap(self._playback)
-        if cap is not None:
-            target = min(target, cap)
+        refused = cap is not None and target > cap
+        if refused:
+            target = cap
         await self.coordinator.client.async_set_volume(target)
+        if data:
+            self._playback["volumeData"] = {**data, "currenttVolume": target}
+        if refused:
+            self.coordinator.async_request_higher_volume()
+            await self._async_move_slider_back(volume)
         await self.coordinator.async_request_refresh()
+
+    async def _async_move_slider_back(self, refused: float) -> None:
+        """Make the frontend slider return to the real volume.
+
+        It keeps the dragged position unless the reported level changes, so the
+        refused level is reported for a moment and then withdrawn.
+        """
+        self._refused_level = refused
+        self.async_write_ha_state()
+        try:
+            await asyncio.sleep(SLIDER_ECHO)
+        finally:
+            self._refused_level = None
+            self.async_write_ha_state()
 
     async def async_volume_up(self) -> None:
         """Increase volume without crossing the cap of the active output."""
@@ -383,9 +414,7 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         )
         current = (self._playback.get("volumeData") or {}).get("currenttVolume")
         # A key press moves by the step set on the device.
-        if cap is not None and (
-            not isinstance(current, int) or current + step > cap
-        ):
+        if cap is not None and (not isinstance(current, int) or current + step > cap):
             if isinstance(current, int) and current < cap:
                 await self.coordinator.client.async_set_volume(cap)
         else:

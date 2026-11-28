@@ -762,16 +762,21 @@ class EversoloApiClient:
                     self.allowed_volume_db,
                 )
                 await self.async_set_audio_number(setting, self.allowed_volume_db)
-            elif guard == "boot" and (
-                level := next(
-                    (
-                        _decibels(option["title"])
-                        for option in setting["options"]
-                        if option["index"] == setting.get("current")
-                    ),
-                    None,
+            elif (
+                guard == "boot"
+                and (
+                    level := next(
+                        (
+                            _decibels(option["title"])
+                            for option in setting["options"]
+                            if option["index"] == setting.get("current")
+                        ),
+                        None,
+                    )
                 )
-            ) is not None and level > XLR_MAX_VOLUME_DB:
+                is not None
+                and level > XLR_MAX_VOLUME_DB
+            ):
                 safest = max(
                     self.allowed_options(setting),
                     key=lambda option: _decibels(option["title"]),

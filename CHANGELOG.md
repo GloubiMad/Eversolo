@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.2
+
+- Pushing the volume slider past the cap now moves it back, starts the request for the higher volume and shows a notification. The two confirmations are still required.
+
 ## 1.3.1
 
 - Show the application the device is playing in the music application list, instead of only the last one launched from Home Assistant.
