@@ -25,6 +25,12 @@ CONF_POWER_BEHAVIOR = "power_behavior"
 
 WOL_PORTS = (9517, 9)
 
+# Highest volume allowed while the XLR output is in use: it may feed a power
+# amplifier with no volume control of its own.
+XLR_MAX_VOLUME_DB = -35.0
+# One raw volume unit is 0.5 dB and `maxVolume` is 0 dB (110 reads -45.0 dB).
+VOLUME_UNITS_PER_DB = 2
+
 CONF_NET_MAC = "net_mac"
 CONF_MODEL = "model"
 CONF_FIRMWARE = "firmware"

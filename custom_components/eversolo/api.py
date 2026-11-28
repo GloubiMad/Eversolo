@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import json
+import re
 import socket
 from typing import Any
 
 import aiohttp
 from yarl import URL
 
-from .const import LOGGER
+from .const import LOGGER, VOLUME_UNITS_PER_DB, XLR_MAX_VOLUME_DB
 
 API_TIMEOUT = aiohttp.ClientTimeout(total=5)
 MAX_CONCURRENT_REQUESTS = 2
@@ -57,6 +58,34 @@ MUSIC_APP_HINTS = (
     "tidal",
     "tunein",
 )
+
+
+# Sources whose live audio block is authoritative: Bluetooth (4), Spotify
+# Connect (6), DLNA (7) and streaming apps such as Deezer (8). On these the
+# firmware leaves `playingMusic` on whatever the internal player played last.
+LIVE_PLAY_TYPES = (4, 6, 7, 8)
+AUDIO_SETTINGS_ROOT = "/SystemSettings/audioSettings/"
+AUDIO_MENUS = {
+    "xlr": "getXlrOutputOption",
+    "rca": "getRcaOutputOption",
+    "sub": "getSubOutputOption",
+    "usb_dac": "getUsbDacOutputOption",
+    "spdif": "getSpdifOutputOption",
+    "hdmi": "getHdmiOutputOption",
+}
+REPLAYGAIN_PATH = "/SystemSettings/playSettings/getReplaygainList"
+# Query templates the device advertises for its sliders.
+SLIDER_QUERY = "index="
+TYPED_SLIDER_QUERY = "index=%s&type=%s"
+DELAY_QUERY = "unit=%s&mainDistance=%s&subDistance=%s&type=%s"
+# Sliders sharing one typed command, with the `type` value measured on a DMP-A6.
+TYPED_SLIDERS = (
+    ("pcmObj", 0, "pcm", "PCM", None),
+    ("dsdObj", 1, "dsd", "DSD", None),
+    ("crossoverObj", 0, "", "", "Hz"),
+)
+# The device advertises no bounds for the speaker distances.
+MAX_DISTANCE_CM = 1500
 
 
 class EversoloApiClientError(Exception):
@@ -136,6 +165,7 @@ class EversoloApiClient:
             "favorites": self.async_get_source_favorites,
             "song_lists": self.async_get_song_lists,
             "play_queue": self.async_get_play_queue,
+            "audio_settings": self.async_get_audio_settings,
         }
 
         results = await asyncio.gather(
@@ -339,6 +369,235 @@ class EversoloApiClient:
         result["transformed_sources"] = self.transform_sources(result)
         result["transformed_outputs"] = self.transform_outputs(result)
         return result
+
+    @staticmethod
+    def has_live_metadata(playback: Mapping[str, Any]) -> bool:
+        """Return whether the live audio block names what is playing."""
+        info = playback.get("everSoloPlayInfo") or {}
+        audio = info.get("everSoloPlayAudioInfo") or {}
+        return playback.get("playType") in LIVE_PLAY_TYPES and bool(
+            audio.get("songName")
+        )
+
+    @staticmethod
+    def volume_cap(playback: Mapping[str, Any]) -> int | None:
+        """Return the highest raw volume allowed on the active output, if any."""
+        volume = playback.get("volumeData") or {}
+        maximum = volume.get("maxVolume")
+        if not str(volume.get("volumeTag", "")).startswith("XLR") or not isinstance(
+            maximum, int
+        ):
+            return None
+        return max(0, maximum + round(XLR_MAX_VOLUME_DB * VOLUME_UNITS_PER_DB))
+
+    @staticmethod
+    def _audio_setting_path(url: Any, verb: str, query: str = "") -> str | None:
+        """Return a device-advertised settings path, only if it is the expected one.
+
+        The paths come from the device, so nothing outside the audio settings,
+        with another verb or another query, is ever requested.
+        """
+        if not isinstance(url, str):
+            return None
+        path, _, found_query = url.partition("?")
+        if (
+            found_query != query
+            or not path.startswith(AUDIO_SETTINGS_ROOT)
+            or ".." in path
+            or not path.rsplit("/", 1)[-1].startswith(verb)
+        ):
+            return None
+        return path
+
+    @staticmethod
+    def _select_setting(
+        title: str, response: Mapping[str, Any], set_path: str
+    ) -> dict[str, Any] | None:
+        """Normalize a device option list."""
+        options = [
+            {"index": option["index"], "title": str(option["title"])}
+            for option in response.get("data") or []
+            if isinstance(option, Mapping)
+            and isinstance(option.get("index"), int)
+            and option.get("title")
+        ]
+        if not options:
+            return None
+        return {
+            "kind": "select",
+            "title": title,
+            "set_path": set_path,
+            "options": options,
+            "current": response.get("currentIndex"),
+        }
+
+    @staticmethod
+    def _slider_setting(
+        title: str,
+        slider: Mapping[str, Any],
+        set_path: str,
+        params: Mapping[str, Any],
+        unit: str | None,
+    ) -> dict[str, Any] | None:
+        """Normalize a device slider.
+
+        The command takes the slider position (0..maxProgress), while the
+        device labels both ends in the displayed unit.
+        """
+        ends = [
+            re.match(r"\s*(-?\d+(?:\.\d+)?)", str(slider.get(key)))
+            for key in ("startTitle", "endTitle")
+        ]
+        position = slider.get("currentProgress")
+        positions = slider.get("maxProgress")
+        if not all(ends) or not isinstance(position, int) or not positions:
+            return None
+        low, high = (float(end.group(1)) for end in ends if end)
+        return {
+            "kind": "number",
+            "title": title,
+            "set_path": set_path,
+            "params": dict(params),
+            "param": "index",
+            "current": position,
+            "min": low,
+            "max": high,
+            "offset": low,
+            "scale": (high - low) / positions,
+            "unit": unit,
+        }
+
+    @classmethod
+    def _slider_settings(cls, item: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        """Return the sliders one menu item holds, keyed by key suffix."""
+        title = str(item.get("title") or item["tag"])
+        url = item.get("url")
+        found: dict[str, dict[str, Any]] = {}
+        if path := cls._audio_setting_path(url, "set", SLIDER_QUERY):
+            label = str(item.get("currentTitle") or item.get("startTitle") or "")
+            unit = next((u for u in ("dB", "ms", "Hz") if label.endswith(u)), None)
+            if setting := cls._slider_setting(title, item, path, {}, unit):
+                found[""] = setting
+        elif path := cls._audio_setting_path(url, "set", TYPED_SLIDER_QUERY):
+            for field, kind, suffix, label, unit in TYPED_SLIDERS:
+                if not isinstance(slider := item.get(field), Mapping):
+                    continue
+                if setting := cls._slider_setting(
+                    f"{title} {label}".strip(), slider, path, {"type": kind}, unit
+                ):
+                    found[suffix] = setting
+        elif path := cls._audio_setting_path(url, "set", DELAY_QUERY):
+            names = ("unit", "mainDistance", "subDistance")
+            params = {name: item.get(name) for name in names}
+            # Only unit 0, centimetres, has been observed.
+            if params["unit"] != 0 or not all(
+                isinstance(value, int) for value in params.values()
+            ):
+                return found
+            for suffix, param, text in (
+                ("main", "mainDistance", "mainDelayStr"),
+                ("sub", "subDistance", "subDelayStr"),
+            ):
+                speaker = re.split("[:：]", str(item.get(text) or param))[0]
+                found[suffix] = {
+                    "kind": "number",
+                    "title": f"{title} - {speaker}",
+                    "set_path": path,
+                    "params": {**params, "type": 0},
+                    "param": param,
+                    "current": params[param],
+                    "min": 0.0,
+                    "max": float(MAX_DISTANCE_CM),
+                    "offset": 0.0,
+                    "scale": 1.0,
+                    "unit": "cm",
+                }
+        return found
+
+    async def async_get_audio_settings(self) -> dict[str, dict[str, Any]]:
+        """Return the output settings this device describes about itself."""
+        settings: dict[str, dict[str, Any]] = {}
+        for menu, getter in AUDIO_MENUS.items():
+            try:
+                response = await self._request_json(f"{AUDIO_SETTINGS_ROOT}{getter}")
+            except (
+                EversoloApiClientResponseError,
+                EversoloApiClientUnsupportedError,
+            ) as err:
+                # A menu the model or the active output lacks answers 803.
+                LOGGER.debug("No %s audio menu: %s", menu, err)
+                continue
+            for item in response.get("items") or []:
+                if not isinstance(item, Mapping) or not item.get("tag"):
+                    continue
+                key = f"{menu}_{item['tag']}"
+                title = str(item.get("title") or item["tag"])
+                url = item.get("url")
+                if switch_path := self._audio_setting_path(url, "set", "switch="):
+                    if isinstance(item.get("switchStatus"), bool):
+                        settings[key] = {
+                            "kind": "switch",
+                            "menu": menu,
+                            "title": title,
+                            "set_path": switch_path,
+                            "current": item["switchStatus"],
+                        }
+                    continue
+                if sliders := self._slider_settings(item):
+                    for suffix, setting in sliders.items():
+                        slider_key = f"{key}_{suffix}" if suffix else key
+                        settings[slider_key] = {**setting, "menu": menu}
+                    continue
+                if not (list_path := self._audio_setting_path(url, "get")):
+                    continue
+                try:
+                    options = await self._request_json(list_path)
+                except (
+                    EversoloApiClientResponseError,
+                    EversoloApiClientUnsupportedError,
+                ) as err:
+                    LOGGER.debug("Could not read %s: %s", key, err)
+                    continue
+                set_path = self._audio_setting_path(options.get("url"), "set", "index=")
+                if set_path and (
+                    setting := self._select_setting(title, options, set_path)
+                ):
+                    settings[key] = {**setting, "menu": menu}
+
+        try:
+            replaygain = await self._request_json(REPLAYGAIN_PATH)
+        except (
+            EversoloApiClientResponseError,
+            EversoloApiClientUnsupportedError,
+        ) as err:
+            LOGGER.debug("No ReplayGain setting: %s", err)
+        else:
+            if setting := self._select_setting(
+                "ReplayGain",
+                replaygain,
+                "/SystemSettings/playSettings/setReplaygain",
+            ):
+                settings["replaygain"] = {**setting, "menu": "play"}
+        return settings
+
+    async def async_set_audio_option(self, set_path: str, index: int) -> None:
+        """Choose an entry of a device option list."""
+        await self._request_bytes(set_path, {"index": index})
+
+    async def async_set_audio_number(
+        self, setting: Mapping[str, Any], value: float
+    ) -> None:
+        """Move a slider to a value given in its displayed unit."""
+        value = max(setting["min"], min(setting["max"], value))
+        raw = round((value - setting["offset"]) / setting["scale"])
+        await self._request_bytes(
+            setting["set_path"], {**setting["params"], setting["param"]: raw}
+        )
+
+    async def async_set_audio_switch(self, set_path: str, enabled: bool) -> None:
+        """Turn a device audio switch on or off."""
+        # The DMP-A6 answers 805 to "true"/"false" and accepts only 1/0.
+        await self._request_bytes(set_path, {"switch": int(enabled)})
 
     async def async_get_vu_mode_state(self) -> dict[str, Any]:
         """Return the available VU display modes."""
@@ -563,7 +822,8 @@ class EversoloApiClient:
 
     async def async_set_loop_mode(self, mode: int) -> None:
         """Set repeat/shuffle mode."""
-        await self._request_bytes("/ZidooMusicControl/v2/setLoopMode", {"mode": mode})
+        # Any other parameter name is accepted but sets the mode to 0.
+        await self._request_bytes("/ZidooMusicControl/v2/setLoopMode", {"loop": mode})
 
     async def async_get_device_model(self) -> dict[str, Any]:
         """Fetch device identity and feature flags across firmware variants."""

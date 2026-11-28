@@ -194,6 +194,7 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise UpdateFailed(f"Invalid Eversolo response: {err}") from err
 
         self._failed_polls = 0
+        await self._async_enforce_volume_cap(playback)
         now = time.monotonic()
         if now >= self._settings_refresh_at:
             self._settings_data = await self.client.async_get_settings_data(
@@ -203,6 +204,29 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self.last_realtime_update = dt_util.utcnow()
         return {"music_control_state": playback, **self._settings_data}
+
+    async def _async_enforce_volume_cap(self, playback: dict[str, Any]) -> None:
+        """Bring the volume back down when it was raised past the cap elsewhere.
+
+        The knob, the remote and the Eversolo app do not go through Home
+        Assistant, so this only acts after the next poll.
+        """
+        cap = self.client.volume_cap(playback)
+        volume = playback.get("volumeData") or {}
+        current = volume.get("currenttVolume")
+        if cap is None or not isinstance(current, int) or current <= cap:
+            return
+        LOGGER.warning(
+            "Eversolo volume %s is above the XLR limit, lowering it to %s",
+            current,
+            cap,
+        )
+        try:
+            await self.client.async_set_volume(cap)
+        except EversoloApiClientError as err:
+            LOGGER.error("Could not lower the Eversolo volume: %s", err)
+            return
+        playback["volumeData"] = {**volume, "currenttVolume": cap}
 
     async def async_refresh_settings(self) -> None:
         """Force settings to refresh after a command changes them."""

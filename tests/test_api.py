@@ -166,6 +166,7 @@ async def test_settings_refresh_tolerates_optional_endpoints(client) -> None:
         side_effect=api.EversoloApiClientUnsupportedError()
     )
     client.async_get_play_queue = AsyncMock(return_value=[{"title": "FIP"}])
+    client.async_get_audio_settings = AsyncMock(return_value={})
     client.async_has_knob_color = AsyncMock(return_value=False)
 
     result = await client.async_get_settings_data({"knob_brightness": 33})
@@ -341,7 +342,102 @@ async def test_control_commands_use_structured_parameters(client) -> None:
     assert calls[0].args[1] == {"isMute": 0}
     assert calls[1].args[1] == {"tag": "RCA/A", "index": 9}
     assert calls[2].args[1] == {"tag": "XLR/RCA", "index": 7}
+    assert calls[3].args[1] == {"loop": 2}
     assert calls[4].args[1] == {"time": 0}
+
+
+@pytest.mark.asyncio
+async def test_audio_switch_is_sent_as_a_number(client) -> None:
+    """The device refuses true/false and accepts 1/0."""
+    client._request_bytes = AsyncMock(return_value=b"")
+    await client.async_set_audio_switch("/SystemSettings/audioSettings/a/setX", True)
+    assert client._request_bytes.await_args.args[1] == {"switch": 1}
+
+
+@pytest.mark.parametrize(
+    ("tag", "expected"),
+    [("XLR", 130), ("XLRRCA", 130), ("RCA", None), ("", None)],
+)
+def test_volume_cap_applies_to_xlr_outputs_only(client, tag, expected) -> None:
+    """-35 dB is raw 130 on the 0..200 scale."""
+    playback = {"volumeData": {"volumeTag": tag, "maxVolume": 200}}
+    assert client.volume_cap(playback) == expected
+
+
+def _sub_item(query: str, **fields) -> dict:
+    """Return a menu item advertising a slider command."""
+    url = f"/SystemSettings/audioSettings/subOutputOption/setX?{query}"
+    return {"tag": "T", "title": "Title", "url": url, **fields}
+
+
+@pytest.mark.asyncio
+async def test_slider_converts_display_value_to_position(client) -> None:
+    """The command takes the position, not the displayed value."""
+    item = _sub_item(
+        "index=",
+        startTitle="-15 dB",
+        endTitle="15 dB",
+        currentTitle="0 dB",
+        currentProgress=30,
+        maxProgress=60,
+    )
+    setting = client._slider_settings(item)[""]
+    assert (setting["min"], setting["scale"], setting["unit"]) == (-15, 0.5, "dB")
+    client._request_bytes = AsyncMock(return_value=b"")
+    await client.async_set_audio_number(setting, 0.5)
+    assert client._request_bytes.await_args.args[1] == {"index": 31}
+    await client.async_set_audio_number(setting, 99)
+    assert client._request_bytes.await_args.args[1] == {"index": 60}
+
+
+def test_typed_sliders_are_split_by_type(client) -> None:
+    """PCM and DSD share one command and differ by `type`."""
+    slider = {
+        "startTitle": "5",
+        "endTitle": "15",
+        "currentProgress": 5,
+        "maxProgress": 10,
+    }
+    found = client._slider_settings(
+        _sub_item("index=%s&type=%s", pcmObj=slider, dsdObj=slider)
+    )
+    assert {key: value["params"] for key, value in found.items()} == {
+        "pcm": {"type": 0},
+        "dsd": {"type": 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_speaker_distance_keeps_the_other_one(client) -> None:
+    """Both distances travel together, so the untouched one is resent."""
+    item = _sub_item(
+        "unit=%s&mainDistance=%s&subDistance=%s&type=%s",
+        unit=0,
+        mainDistance=300,
+        subDistance=250,
+    )
+    client._request_bytes = AsyncMock(return_value=b"")
+    await client.async_set_audio_number(client._slider_settings(item)["main"], 310)
+    assert client._request_bytes.await_args.args[1] == {
+        "unit": 0,
+        "mainDistance": 310,
+        "subDistance": 250,
+        "type": 0,
+    }
+    assert client._slider_settings({**item, "unit": 1}) == {}
+
+
+@pytest.mark.parametrize(
+    ("play_type", "song", "expected"),
+    [(8, "Warflower", True), (5, "Warflower", False), (8, "", False)],
+)
+def test_live_metadata_detection(client, play_type, song, expected) -> None:
+    """Only a streamed source that names its track overrides the local one."""
+    playback = {
+        "playType": play_type,
+        "everSoloPlayInfo": {"everSoloPlayAudioInfo": {"songName": song}},
+    }
+    assert client.has_live_metadata(playback) is expected
 
 
 def test_artwork_urls_and_host_validation(client) -> None:

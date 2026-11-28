@@ -29,7 +29,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .api import EversoloApiClientError
+from .api import EversoloApiClient, EversoloApiClientError
+from .const import VOLUME_UNITS_PER_DB
 from .coordinator import EversoloDataUpdateCoordinator
 from .dlna import EversoloDlnaError, async_play_stream
 from .entity import EversoloEntity
@@ -218,10 +219,20 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         subtitle = str(self._play_info.get("playTypeSubtitle") or "")
         return subtitle.casefold() == "dlna" or self._playback.get("playType") == 7
 
+    @property
+    def _has_live_metadata(self) -> bool:
+        """Return whether a streamed source names what is playing."""
+        return EversoloApiClient.has_live_metadata(self._playback)
+
     def _metadata_value(
         self, local_key: str, audio_key: str, bt_key: str
     ) -> str | None:
         """Read metadata from firmware-specific structures."""
+        if self._has_live_metadata:
+            # No fallback: a missing artist must not be borrowed from the
+            # unrelated track left in `playingMusic`.
+            value = self._audio_info.get(audio_key)
+            return str(value) if value else None
         sources = (
             (self._audio_info.get(audio_key), self._playing_music.get(local_key))
             if self._is_streaming_to_device
@@ -235,6 +246,17 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
     @property
     def media_image_url(self) -> str | None:
         """Return a device-local artwork URL for Home Assistant to proxy."""
+        # Streaming apps put their own icon in `icon` and the cover in
+        # `onlineIcon`; `albumUrl` is then a path on the device's storage.
+        online = self._play_info.get("onlineIcon")
+        if self._playback.get("playType") == 8 and self._has_live_metadata:
+            if not online:
+                return None
+            online = str(online)
+            if online.startswith("http"):
+                return online
+            # The path carries a query string, which must stay a query.
+            return self.coordinator.client.create_image_url_by_path(online)
         if self._is_streaming_to_device:
             # Showing the stopped station's logo over a DLNA stream is worse
             # than showing nothing.
@@ -296,12 +318,13 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         """Expose useful audiophile metadata without creating entity clutter."""
         output = self._play_info.get("everSoloPlayOutputInfo") or {}
         volume = self._playback.get("volumeData") or {}
+        local = {} if self._has_live_metadata else self._playing_music
         attributes = {
-            "audio_format": self._playing_music.get("extension"),
-            "sample_rate": self._playing_music.get("sampleRate"),
-            "bit_depth": self._playing_music.get("bits"),
-            "bitrate": self._playing_music.get("bitrate"),
-            "channels": self._playing_music.get("channels"),
+            "audio_format": local.get("extension"),
+            "sample_rate": local.get("sampleRate"),
+            "bit_depth": local.get("bits"),
+            "bitrate": local.get("bitrate"),
+            "channels": local.get("channels"),
             "output_codec": output.get("outPutDecodec"),
             "output_sample_rate": output.get("outPutSampleRate"),
             "output_bit_depth": output.get("outPutBits"),
@@ -341,12 +364,25 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
     async def async_set_volume_level(self, volume: float) -> None:
         """Set normalized volume."""
         maximum = int((self._playback.get("volumeData") or {}).get("maxVolume", 200))
-        await self.coordinator.client.async_set_volume(round(volume * maximum))
+        target = round(volume * maximum)
+        cap = EversoloApiClient.volume_cap(self._playback)
+        if cap is not None:
+            target = min(target, cap)
+        await self.coordinator.client.async_set_volume(target)
         await self.coordinator.async_request_refresh()
 
     async def async_volume_up(self) -> None:
-        """Increase volume."""
-        await self.coordinator.client.async_volume_up()
+        """Increase volume without crossing the cap of the active output."""
+        cap = EversoloApiClient.volume_cap(self._playback)
+        current = (self._playback.get("volumeData") or {}).get("currenttVolume")
+        # The device step is a user setting of up to 1 dB, and is not reported.
+        if cap is not None and (
+            not isinstance(current, int) or current + VOLUME_UNITS_PER_DB > cap
+        ):
+            if isinstance(current, int) and current < cap:
+                await self.coordinator.client.async_set_volume(cap)
+        else:
+            await self.coordinator.client.async_volume_up()
         await self.coordinator.async_request_refresh()
 
     async def async_volume_down(self) -> None:
@@ -445,7 +481,7 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
 
     async def async_set_shuffle(self, shuffle: bool) -> None:
         """Enable or disable shuffle."""
-        await self.coordinator.client.async_set_loop_mode(2 if shuffle else 0)
+        await self.coordinator.client.async_set_loop_mode(2 if shuffle else 3)
         await self.coordinator.async_request_refresh()
 
     async def async_browse_media(

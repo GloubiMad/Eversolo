@@ -17,7 +17,9 @@ PLATFORMS: list[Platform] = [
     Platform.BUTTON,
     Platform.LIGHT,
     Platform.MEDIA_PLAYER,
+    Platform.NUMBER,
     Platform.SELECT,
+    Platform.SWITCH,
 ]
 
 type EversoloConfigEntry = ConfigEntry[EversoloDataUpdateCoordinator]

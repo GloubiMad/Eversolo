@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from .audio import EversoloAudioSettingEntity, async_add_audio_entities
 from .coordinator import EversoloDataUpdateCoordinator
 from .entity import EversoloEntity
 
@@ -91,6 +92,37 @@ async def async_setup_entry(
     )
     if coordinator.data.get("streaming_apps"):
         async_add_entities([EversoloStreamingAppSelect(coordinator)])
+    async_add_audio_entities(entry, async_add_entities, "select", EversoloAudioSelect)
+
+
+class EversoloAudioSelect(EversoloAudioSettingEntity, SelectEntity):
+    """Choose among the entries of a device audio option list."""
+
+    @property
+    def options(self) -> list[str]:
+        """Return the entries the device lists."""
+        return [option["title"] for option in self._setting.get("options") or []]
+
+    @property
+    def current_option(self) -> str | None:
+        """Return the selected entry."""
+        current = self._setting.get("current")
+        for option in self._setting.get("options") or []:
+            if option["index"] == current:
+                return option["title"]
+        return None
+
+    async def async_select_option(self, option: str) -> None:
+        """Choose an entry and read it back."""
+        for entry in self._setting.get("options") or []:
+            if entry["title"] != option:
+                continue
+            await self.coordinator.client.async_set_audio_option(
+                self._setting["set_path"], entry["index"]
+            )
+            await self.coordinator.async_refresh_settings()
+            return
+        raise HomeAssistantError(f"Eversolo option {option!r} is unavailable")
 
 
 class EversoloSelect(EversoloEntity, SelectEntity):
