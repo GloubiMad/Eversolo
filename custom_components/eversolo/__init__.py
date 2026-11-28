@@ -5,11 +5,11 @@ from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import format_mac
 
-from .api import EversoloApiClient
+from .api import EversoloApiClient, EversoloApiClientError
 from .const import CONF_NET_MAC, LOGGER
 from .coordinator import EversoloDataUpdateCoordinator
 
@@ -68,5 +68,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: EversoloConfigEntry) -> 
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: EversoloConfigEntry) -> bool:
-    """Unload an Eversolo config entry."""
+    """Unload an Eversolo config entry, leaving the volume locked."""
+    coordinator = entry.runtime_data
+    coordinator.cancel_unlock_request()
+    if coordinator.client.volume_unlocked:
+        try:
+            await coordinator.async_lock_volume()
+        except (EversoloApiClientError, HomeAssistantError) as err:
+            LOGGER.error("Could not lock the Eversolo volume: %s", err)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

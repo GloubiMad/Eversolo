@@ -30,7 +30,6 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import EversoloApiClient, EversoloApiClientError
-from .const import VOLUME_UNITS_PER_DB
 from .coordinator import EversoloDataUpdateCoordinator
 from .dlna import EversoloDlnaError, async_play_stream
 from .entity import EversoloEntity
@@ -329,6 +328,11 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
             "output_sample_rate": output.get("outPutSampleRate"),
             "output_bit_depth": output.get("outPutBits"),
             "volume_display": volume.get("display"),
+            "volume_limit_db": (
+                self.coordinator.client.allowed_volume_db
+                if str(volume.get("volumeTag", "")).startswith("XLR")
+                else None
+            ),
             "playback_source": self._play_info.get("playTypeSubtitle"),
             "dsp_active": self._playback.get("dspActive"),
             "eq_active": self._playback.get("eqActive"),
@@ -365,7 +369,7 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         """Set normalized volume."""
         maximum = int((self._playback.get("volumeData") or {}).get("maxVolume", 200))
         target = round(volume * maximum)
-        cap = EversoloApiClient.volume_cap(self._playback)
+        cap = self.coordinator.client.volume_cap(self._playback)
         if cap is not None:
             target = min(target, cap)
         await self.coordinator.client.async_set_volume(target)
@@ -373,11 +377,14 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
 
     async def async_volume_up(self) -> None:
         """Increase volume without crossing the cap of the active output."""
-        cap = EversoloApiClient.volume_cap(self._playback)
+        cap = self.coordinator.client.volume_cap(self._playback)
+        step = EversoloApiClient.volume_step_units(
+            self.coordinator.data.get("audio_settings") or {}
+        )
         current = (self._playback.get("volumeData") or {}).get("currenttVolume")
-        # The device step is a user setting of up to 1 dB, and is not reported.
+        # A key press moves by the step set on the device.
         if cap is not None and (
-            not isinstance(current, int) or current + VOLUME_UNITS_PER_DB > cap
+            not isinstance(current, int) or current + step > cap
         ):
             if isinstance(current, int) and current < cap:
                 await self.coordinator.client.async_set_volume(cap)

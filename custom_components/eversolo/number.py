@@ -31,7 +31,10 @@ class EversoloAudioNumber(EversoloAudioSettingEntity, NumberEntity):
     @property
     def native_max_value(self) -> float:
         """Return the highest value."""
-        return self._setting.get("max", 100.0)
+        setting = self._setting
+        if not setting:
+            return 100.0
+        return self.coordinator.client.allowed_maximum(setting)
 
     @property
     def native_step(self) -> float:
@@ -53,5 +56,6 @@ class EversoloAudioNumber(EversoloAudioSettingEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Send the new value and read it back."""
-        await self.coordinator.client.async_set_audio_number(self._setting, value)
-        await self.coordinator.async_refresh_settings()
+        await self._async_send(
+            self.coordinator.client.async_set_audio_number(self._setting, value)
+        )

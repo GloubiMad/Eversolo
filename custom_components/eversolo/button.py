@@ -19,6 +19,13 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .coordinator import EversoloDataUpdateCoordinator
 from .entity import EversoloEntity
 
+# Request, then two confirmations: the step each button takes.
+UNLOCK_BUTTONS = (
+    ("volume_unlock_request", 0, "mdi:volume-high"),
+    ("volume_unlock_confirm_1", 1, "mdi:numeric-1-circle"),
+    ("volume_unlock_confirm_2", 2, "mdi:numeric-2-circle"),
+)
+
 
 @dataclass(frozen=True, kw_only=True)
 class EversoloButtonDescription(ButtonEntityDescription):
@@ -132,6 +139,62 @@ async def async_setup_entry(
         for description in ENTITY_DESCRIPTIONS
         if description.supported(coordinator)
     )
+    async_add_entities(
+        [
+            *(
+                EversoloVolumeUnlockButton(coordinator, key, step, icon)
+                for key, step, icon in UNLOCK_BUTTONS
+            ),
+            EversoloVolumeLockButton(coordinator),
+        ]
+    )
+
+
+class EversoloVolumeUnlockButton(EversoloEntity, ButtonEntity):
+    """One step toward the higher volume, available only in its turn."""
+
+    def __init__(
+        self,
+        coordinator: EversoloDataUpdateCoordinator,
+        key: str,
+        step: int,
+        icon: str,
+    ) -> None:
+        """Initialize the step."""
+        super().__init__(coordinator)
+        self._step = step
+        self._attr_translation_key = key
+        self._attr_icon = icon
+        self._attr_unique_id = f"{coordinator.config_entry.entry_id}_{key}"
+
+    @property
+    def available(self) -> bool:
+        """Return whether this is the next step."""
+        return (
+            super().available
+            and not self.coordinator.client.volume_unlocked
+            and self.coordinator.unlock_step == self._step
+        )
+
+    async def async_press(self) -> None:
+        """Take the step."""
+        await self.coordinator.async_advance_unlock(self._step)
+
+
+class EversoloVolumeLockButton(EversoloEntity, ButtonEntity):
+    """Return to the normal volume limit, without any confirmation."""
+
+    _attr_translation_key = "volume_lock"
+    _attr_icon = "mdi:volume-low"
+
+    def __init__(self, coordinator: EversoloDataUpdateCoordinator) -> None:
+        """Initialize the button."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.config_entry.entry_id}_volume_lock"
+
+    async def async_press(self) -> None:
+        """Lock the volume."""
+        await self.coordinator.async_lock_volume()
 
 
 class EversoloButton(EversoloEntity, ButtonEntity):

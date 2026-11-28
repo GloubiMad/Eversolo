@@ -49,6 +49,10 @@
   },
   "entity": {
     "button": {
+      "volume_unlock_request": { "name": "Volume -25 dB: request" },
+      "volume_unlock_confirm_1": { "name": "Volume -25 dB: confirmation 1" },
+      "volume_unlock_confirm_2": { "name": "Volume -25 dB: confirmation 2" },
+      "volume_lock": { "name": "Volume: back to -35 dB" },
       "cycle_screen_mode": { "name": "Cycle VU display" },
       "cycle_screen_mode_spectrum": { "name": "Cycle spectrum display" },
       "power_off": { "name": "Power off" },
@@ -72,6 +76,12 @@
     }
   },
   "exceptions": {
+    "unlock_out_of_order": {
+      "message": "Start again with the request, then both confirmations in order."
+    },
+    "volume_limit_missing": {
+      "message": "This device did not report its analog volume limit."
+    },
     "source_not_found": {
       "message": "The source {source} is not available on this Eversolo. Available sources: {sources}."
     },

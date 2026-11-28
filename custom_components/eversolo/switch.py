@@ -40,7 +40,6 @@ class EversoloAudioSwitch(EversoloAudioSettingEntity, SwitchEntity):
 
     async def _async_set(self, enabled: bool) -> None:
         """Send the new state and read it back."""
-        await self.coordinator.client.async_set_audio_switch(
-            self._setting["set_path"], enabled
+        await self._async_send(
+            self.coordinator.client.async_set_audio_switch(self._setting, enabled)
         )
-        await self.coordinator.async_refresh_settings()

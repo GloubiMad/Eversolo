@@ -12,7 +12,12 @@ from typing import Any
 import aiohttp
 from yarl import URL
 
-from .const import LOGGER, VOLUME_UNITS_PER_DB, XLR_MAX_VOLUME_DB
+from .const import (
+    LOGGER,
+    VOLUME_UNITS_PER_DB,
+    XLR_MAX_VOLUME_DB,
+    XLR_UNLOCKED_VOLUME_DB,
+)
 
 API_TIMEOUT = aiohttp.ClientTimeout(total=5)
 MAX_CONCURRENT_REQUESTS = 2
@@ -64,16 +69,18 @@ MUSIC_APP_HINTS = (
 # Connect (6), DLNA (7) and streaming apps such as Deezer (8). On these the
 # firmware leaves `playingMusic` on whatever the internal player played last.
 LIVE_PLAY_TYPES = (4, 6, 7, 8)
-AUDIO_SETTINGS_ROOT = "/SystemSettings/audioSettings/"
-AUDIO_MENUS = {
-    "xlr": "getXlrOutputOption",
-    "rca": "getRcaOutputOption",
-    "sub": "getSubOutputOption",
-    "usb_dac": "getUsbDacOutputOption",
-    "spdif": "getSpdifOutputOption",
-    "hdmi": "getHdmiOutputOption",
-}
-REPLAYGAIN_PATH = "/SystemSettings/playSettings/getReplaygainList"
+SETTINGS_ROOT = "/SystemSettings/"
+# The tree the device describes: Audio, Playback, Display and General menus.
+SETTINGS_TREE = "/SystemSettings/getSystemSettings"
+# Menus the tree leaves out.
+EXTRA_MENUS = (("Subwoofer", "/SystemSettings/audioSettings/getSubOutputOption"),)
+# Already exposed by other entities, or not a setting.
+SKIPPED_TAGS = frozenset(
+    {"ScreenBrightness", "KnobBrightness", "VUMode", "SpPlayMode", "About"}
+)
+MAX_MENU_DEPTH = 3
+# Volume step assumed while the device setting is unknown: the largest, 3 dB.
+DEFAULT_STEP_UNITS = 6
 # Query templates the device advertises for its sliders.
 SLIDER_QUERY = "index="
 TYPED_SLIDER_QUERY = "index=%s&type=%s"
@@ -92,6 +99,10 @@ class EversoloApiClientError(Exception):
     """Base exception for Eversolo API failures."""
 
 
+class EversoloVolumeBlockedError(EversoloApiClientError):
+    """Raised when a command would go past the allowed volume."""
+
+
 class EversoloApiClientCommunicationError(EversoloApiClientError):
     """Raised when the device cannot be reached."""
 
@@ -106,6 +117,12 @@ class EversoloApiClientResponseError(EversoloApiClientError):
 
 class EversoloApiClientUnsupportedError(EversoloApiClientError):
     """Raised when a model or firmware does not support an endpoint."""
+
+
+def _decibels(title: str) -> float | None:
+    """Return the level a label such as "-35 dB" names."""
+    match = re.match(r"\s*(-?\d+(?:\.\d+)?)\s*dB", title)
+    return float(match.group(1)) if match else None
 
 
 class EversoloApiClient:
@@ -123,6 +140,8 @@ class EversoloApiClient:
         self._session = session
         self._request_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         self._library_prefix: str | None = None
+        # Raised only by the double confirmation, and never persisted.
+        self.volume_unlocked = False
 
     @property
     def host(self) -> str:
@@ -379,8 +398,12 @@ class EversoloApiClient:
             audio.get("songName")
         )
 
-    @staticmethod
-    def volume_cap(playback: Mapping[str, Any]) -> int | None:
+    @property
+    def allowed_volume_db(self) -> float:
+        """Return the highest volume currently allowed on the analog outputs."""
+        return XLR_UNLOCKED_VOLUME_DB if self.volume_unlocked else XLR_MAX_VOLUME_DB
+
+    def volume_cap(self, playback: Mapping[str, Any]) -> int | None:
         """Return the highest raw volume allowed on the active output, if any."""
         volume = playback.get("volumeData") or {}
         maximum = volume.get("maxVolume")
@@ -388,45 +411,83 @@ class EversoloApiClient:
             maximum, int
         ):
             return None
-        return max(0, maximum + round(XLR_MAX_VOLUME_DB * VOLUME_UNITS_PER_DB))
+        return max(0, maximum + round(self.allowed_volume_db * VOLUME_UNITS_PER_DB))
 
     @staticmethod
-    def _audio_setting_path(url: Any, verb: str, query: str = "") -> str | None:
-        """Return a device-advertised settings path, only if it is the expected one.
+    def volume_step_units(settings: Mapping[str, Mapping[str, Any]]) -> int:
+        """Return how many raw units one volume key press moves."""
+        for setting in settings.values():
+            if str(setting.get("set_path", "")).endswith("/setStupVolume"):
+                for option in setting.get("options") or []:
+                    decibels = _decibels(option["title"])
+                    if option["index"] == setting.get("current") and decibels:
+                        return round(abs(decibels) * VOLUME_UNITS_PER_DB)
+        return DEFAULT_STEP_UNITS
 
-        The paths come from the device, so nothing outside the audio settings,
-        with another verb or another query, is ever requested.
+    @staticmethod
+    def _setting_command(
+        url: Any, verb: str, template: str = ""
+    ) -> tuple[str, dict[str, str]] | None:
+        """Return a device-advertised settings command, only if it is expected.
+
+        The paths come from the device, so nothing outside the settings, with
+        another verb, an unexpected query or a factory reset is ever requested.
+        `template` is "" for a read, "index=" or "switch=" for a write that
+        may carry fixed parameters first, or a full query template.
         """
         if not isinstance(url, str):
             return None
-        path, _, found_query = url.partition("?")
+        path, _, query = url.partition("?")
         if (
-            found_query != query
-            or not path.startswith(AUDIO_SETTINGS_ROOT)
+            not path.startswith(SETTINGS_ROOT)
             or ".." in path
+            or "reset" in path.casefold()
             or not path.rsplit("/", 1)[-1].startswith(verb)
         ):
             return None
-        return path
+        fixed: dict[str, str] = {}
+        if template in ("index=", "switch="):
+            *pairs, last = query.split("&")
+            if last != template:
+                return None
+            for pair in pairs:
+                name, _, value = pair.partition("=")
+                if not name or not value or "%" in value:
+                    return None
+                fixed[name] = value
+        elif query != template:
+            return None
+        return path, fixed
 
     @staticmethod
     def _select_setting(
-        title: str, response: Mapping[str, Any], set_path: str
+        title: str,
+        response: Mapping[str, Any],
+        set_path: str,
+        params: Mapping[str, Any],
     ) -> dict[str, Any] | None:
-        """Normalize a device option list."""
-        options = [
-            {"index": option["index"], "title": str(option["title"])}
-            for option in response.get("data") or []
-            if isinstance(option, Mapping)
-            and isinstance(option.get("index"), int)
-            and option.get("title")
-        ]
+        """Normalize a device option list, keeping every title distinct."""
+        options: list[dict[str, Any]] = []
+        titles: set[str] = set()
+        for option in response.get("data") or []:
+            if not (
+                isinstance(option, Mapping)
+                and isinstance(option.get("index"), int)
+                and option.get("title")
+            ):
+                continue
+            name = str(option["title"])
+            if name in titles:
+                name = f"{name} ({option['index']})"
+            titles.add(name)
+            options.append({"index": option["index"], "title": name})
         if not options:
             return None
         return {
             "kind": "select",
             "title": title,
             "set_path": set_path,
+            "params": dict(params),
             "options": options,
             "current": response.get("currentIndex"),
         }
@@ -473,20 +534,25 @@ class EversoloApiClient:
         title = str(item.get("title") or item["tag"])
         url = item.get("url")
         found: dict[str, dict[str, Any]] = {}
-        if path := cls._audio_setting_path(url, "set", SLIDER_QUERY):
+        if command := cls._setting_command(url, "set", SLIDER_QUERY):
+            path, fixed = command
             label = str(item.get("currentTitle") or item.get("startTitle") or "")
             unit = next((u for u in ("dB", "ms", "Hz") if label.endswith(u)), None)
-            if setting := cls._slider_setting(title, item, path, {}, unit):
+            if setting := cls._slider_setting(title, item, path, fixed, unit):
                 found[""] = setting
-        elif path := cls._audio_setting_path(url, "set", TYPED_SLIDER_QUERY):
+        elif command := cls._setting_command(url, "set", TYPED_SLIDER_QUERY):
             for field, kind, suffix, label, unit in TYPED_SLIDERS:
                 if not isinstance(slider := item.get(field), Mapping):
                     continue
                 if setting := cls._slider_setting(
-                    f"{title} {label}".strip(), slider, path, {"type": kind}, unit
+                    f"{title} {label}".strip(),
+                    slider,
+                    command[0],
+                    {"type": kind},
+                    unit,
                 ):
                     found[suffix] = setting
-        elif path := cls._audio_setting_path(url, "set", DELAY_QUERY):
+        elif command := cls._setting_command(url, "set", DELAY_QUERY):
             names = ("unit", "mainDistance", "subDistance")
             params = {name: item.get(name) for name in names}
             # Only unit 0, centimetres, has been observed.
@@ -502,7 +568,7 @@ class EversoloApiClient:
                 found[suffix] = {
                     "kind": "number",
                     "title": f"{title} - {speaker}",
-                    "set_path": path,
+                    "set_path": command[0],
                     "params": {**params, "type": 0},
                     "param": param,
                     "current": params[param],
@@ -514,90 +580,213 @@ class EversoloApiClient:
                 }
         return found
 
-    async def async_get_audio_settings(self) -> dict[str, dict[str, Any]]:
-        """Return the output settings this device describes about itself."""
-        settings: dict[str, dict[str, Any]] = {}
-        for menu, getter in AUDIO_MENUS.items():
-            try:
-                response = await self._request_json(f"{AUDIO_SETTINGS_ROOT}{getter}")
-            except (
-                EversoloApiClientResponseError,
-                EversoloApiClientUnsupportedError,
-            ) as err:
-                # A menu the model or the active output lacks answers 803.
-                LOGGER.debug("No %s audio menu: %s", menu, err)
-                continue
-            for item in response.get("items") or []:
-                if not isinstance(item, Mapping) or not item.get("tag"):
-                    continue
-                key = f"{menu}_{item['tag']}"
-                title = str(item.get("title") or item["tag"])
-                url = item.get("url")
-                if switch_path := self._audio_setting_path(url, "set", "switch="):
-                    if isinstance(item.get("switchStatus"), bool):
-                        settings[key] = {
-                            "kind": "switch",
-                            "menu": menu,
-                            "title": title,
-                            "set_path": switch_path,
-                            "current": item["switchStatus"],
-                        }
-                    continue
-                if sliders := self._slider_settings(item):
-                    for suffix, setting in sliders.items():
-                        slider_key = f"{key}_{suffix}" if suffix else key
-                        settings[slider_key] = {**setting, "menu": menu}
-                    continue
-                if not (list_path := self._audio_setting_path(url, "get")):
-                    continue
-                try:
-                    options = await self._request_json(list_path)
-                except (
-                    EversoloApiClientResponseError,
-                    EversoloApiClientUnsupportedError,
-                ) as err:
-                    LOGGER.debug("Could not read %s: %s", key, err)
-                    continue
-                set_path = self._audio_setting_path(options.get("url"), "set", "index=")
-                if set_path and (
-                    setting := self._select_setting(title, options, set_path)
-                ):
-                    settings[key] = {**setting, "menu": menu}
+    @staticmethod
+    def _volume_guard(setting: Mapping[str, Any]) -> str | None:
+        """Return which volume protection applies to a setting, if any.
 
+        Matched on the command rather than the title or tag, for the analog
+        outputs only: they may feed a power amplifier.
+        """
+        command = str(setting.get("set_path", "")).rsplit("/", 1)[-1].casefold()
+        if "passthrough" in command:
+            return "passthrough"
+        if "maxvolumelimit" in command and "digital" not in str(
+            setting.get("params", {}).get("tag", "")
+        ):
+            return "limit"
+        if command == "setanalogbootvolume":
+            return "boot"
+        return None
+
+    async def _async_read_menu(self, path: str) -> dict[str, Any] | None:
+        """Read a menu or an option list, or nothing when the model lacks it."""
         try:
-            replaygain = await self._request_json(REPLAYGAIN_PATH)
+            return await self._request_json(path)
         except (
             EversoloApiClientResponseError,
             EversoloApiClientUnsupportedError,
         ) as err:
-            LOGGER.debug("No ReplayGain setting: %s", err)
-        else:
-            if setting := self._select_setting(
-                "ReplayGain",
-                replaygain,
-                "/SystemSettings/playSettings/setReplaygain",
-            ):
-                settings["replaygain"] = {**setting, "menu": "play"}
+            LOGGER.debug("No settings at %s: %s", path, err)
+            return None
+
+    async def _async_add_menu_item(
+        self,
+        settings: dict[str, dict[str, Any]],
+        item: Any,
+        parent: str | None,
+        visited: set[str],
+        depth: int,
+    ) -> None:
+        """Turn one menu item into settings, walking into its submenu."""
+        if not isinstance(item, Mapping) or not item.get("tag"):
+            return
+        tag = str(item["tag"]).removeprefix("SettingsItem").removeprefix("Tag")
+        if tag in SKIPPED_TAGS:
+            return
+        title = str(item.get("title") or tag)
+        url = item.get("url")
+        found: dict[str, dict[str, Any]] = {}
+
+        if command := self._setting_command(url, "set", "switch="):
+            if isinstance(item.get("switchStatus"), bool):
+                found[""] = {
+                    "kind": "switch",
+                    "title": title,
+                    "set_path": command[0],
+                    "params": command[1],
+                    "current": item["switchStatus"],
+                }
+        elif sliders := self._slider_settings(item):
+            found = sliders
+        elif command := self._setting_command(url, "get"):
+            if command[0] in visited or depth >= MAX_MENU_DEPTH:
+                return
+            visited.add(command[0])
+            response = await self._async_read_menu(command[0])
+            if response is None:
+                return
+            if isinstance(response.get("items"), list):
+                for child in response["items"]:
+                    await self._async_add_menu_item(
+                        settings, child, title, visited, depth + 1
+                    )
+                return
+            if setter := self._setting_command(response.get("url"), "set", "index="):
+                if setting := self._select_setting(title, response, *setter):
+                    found[""] = setting
+
+        for suffix, setting in found.items():
+            leaf = setting["set_path"].rsplit("/", 1)[-1]
+            key = "_".join(filter(None, (tag, leaf, suffix)))
+            name = setting["title"]
+            if parent:
+                name = f"{parent} - {name}"
+            if any(other["name"] == name for other in settings.values()):
+                name = f"{name} ({tag})"
+            setting = {**setting, "name": name}
+            setting["guard"] = self._volume_guard(setting)
+            settings[key] = setting
+
+    async def async_get_audio_settings(self) -> dict[str, dict[str, Any]]:
+        """Return every setting the device describes about itself."""
+        tree = await self._request_json(SETTINGS_TREE)
+        settings: dict[str, dict[str, Any]] = {}
+        visited: set[str] = set()
+        for section in tree.get("settings") or []:
+            for item in section.get("items") or []:
+                await self._async_add_menu_item(settings, item, None, visited, 0)
+        for parent, path in EXTRA_MENUS:
+            if path in visited:
+                continue
+            visited.add(path)
+            response = await self._async_read_menu(path) or {}
+            for item in response.get("items") or []:
+                await self._async_add_menu_item(settings, item, parent, visited, 1)
         return settings
 
-    async def async_set_audio_option(self, set_path: str, index: int) -> None:
+    def allowed_options(self, setting: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Return the list entries that may be chosen."""
+        options = list(setting.get("options") or [])
+        if setting.get("guard") != "boot":
+            return options
+        # A start-up volume must stay safe after the volume is locked again.
+        # Entries without a level, such as "Default", are unknown and refused.
+        return [
+            option
+            for option in options
+            if (level := _decibels(option["title"])) is not None
+            and level <= XLR_MAX_VOLUME_DB
+        ]
+
+    def allowed_maximum(self, setting: Mapping[str, Any]) -> float:
+        """Return the highest value a slider may take."""
+        if setting.get("guard") == "limit":
+            return min(setting["max"], self.allowed_volume_db)
+        return setting["max"]
+
+    async def async_set_audio_option(
+        self, setting: Mapping[str, Any], index: int
+    ) -> None:
         """Choose an entry of a device option list."""
-        await self._request_bytes(set_path, {"index": index})
+        if index not in [option["index"] for option in self.allowed_options(setting)]:
+            raise EversoloVolumeBlockedError(
+                f"Option {index} of {setting.get('title')} is not allowed"
+            )
+        await self._request_bytes(
+            setting["set_path"], {**setting.get("params", {}), "index": index}
+        )
 
     async def async_set_audio_number(
         self, setting: Mapping[str, Any], value: float
     ) -> None:
         """Move a slider to a value given in its displayed unit."""
-        value = max(setting["min"], min(setting["max"], value))
+        value = max(setting["min"], min(self.allowed_maximum(setting), value))
         raw = round((value - setting["offset"]) / setting["scale"])
         await self._request_bytes(
             setting["set_path"], {**setting["params"], setting["param"]: raw}
         )
 
-    async def async_set_audio_switch(self, set_path: str, enabled: bool) -> None:
-        """Turn a device audio switch on or off."""
+    async def async_set_audio_switch(
+        self, setting: Mapping[str, Any], enabled: bool
+    ) -> None:
+        """Turn a device switch on or off."""
+        if enabled and setting.get("guard") == "passthrough":
+            raise EversoloVolumeBlockedError(
+                "Volume passthrough outputs at full level and is blocked"
+            )
         # The DMP-A6 answers 805 to "true"/"false" and accepts only 1/0.
-        await self._request_bytes(set_path, {"switch": int(enabled)})
+        await self._request_bytes(
+            setting["set_path"],
+            {**setting.get("params", {}), "switch": int(enabled)},
+        )
+
+    async def async_enforce_volume_settings(
+        self, settings: Mapping[str, Mapping[str, Any]]
+    ) -> bool:
+        """Undo volume settings raised past what is allowed, say from the screen.
+
+        Return whether anything was changed.
+        """
+        changed = False
+        for setting in settings.values():
+            guard = setting.get("guard")
+            if guard == "passthrough" and setting.get("current"):
+                LOGGER.warning("Turning Eversolo volume passthrough off")
+                await self.async_set_audio_switch(setting, False)
+            elif guard == "limit" and (
+                setting["offset"] + setting["current"] * setting["scale"]
+                > self.allowed_volume_db
+            ):
+                LOGGER.warning(
+                    "Lowering the Eversolo volume limit to %s dB",
+                    self.allowed_volume_db,
+                )
+                await self.async_set_audio_number(setting, self.allowed_volume_db)
+            elif guard == "boot" and (
+                level := next(
+                    (
+                        _decibels(option["title"])
+                        for option in setting["options"]
+                        if option["index"] == setting.get("current")
+                    ),
+                    None,
+                )
+            ) is not None and level > XLR_MAX_VOLUME_DB:
+                safest = max(
+                    self.allowed_options(setting),
+                    key=lambda option: _decibels(option["title"]),
+                    default=None,
+                )
+                if safest is None:
+                    continue
+                LOGGER.warning(
+                    "Lowering the Eversolo start-up volume to %s", safest["title"]
+                )
+                await self.async_set_audio_option(setting, safest["index"])
+            else:
+                continue
+            changed = True
+        return changed
 
     async def async_get_vu_mode_state(self) -> dict[str, Any]:
         """Return the available VU display modes."""

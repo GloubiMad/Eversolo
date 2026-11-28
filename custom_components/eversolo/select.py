@@ -100,27 +100,31 @@ class EversoloAudioSelect(EversoloAudioSettingEntity, SelectEntity):
 
     @property
     def options(self) -> list[str]:
-        """Return the entries the device lists."""
-        return [option["title"] for option in self._setting.get("options") or []]
+        """Return the entries that may be chosen."""
+        return [
+            option["title"]
+            for option in self.coordinator.client.allowed_options(self._setting)
+        ]
 
     @property
     def current_option(self) -> str | None:
         """Return the selected entry."""
         current = self._setting.get("current")
-        for option in self._setting.get("options") or []:
+        for option in self.coordinator.client.allowed_options(self._setting):
             if option["index"] == current:
                 return option["title"]
         return None
 
     async def async_select_option(self, option: str) -> None:
         """Choose an entry and read it back."""
-        for entry in self._setting.get("options") or []:
+        for entry in self.coordinator.client.allowed_options(self._setting):
             if entry["title"] != option:
                 continue
-            await self.coordinator.client.async_set_audio_option(
-                self._setting["set_path"], entry["index"]
+            await self._async_send(
+                self.coordinator.client.async_set_audio_option(
+                    self._setting, entry["index"]
+                )
             )
-            await self.coordinator.async_refresh_settings()
             return
         raise HomeAssistantError(f"Eversolo option {option!r} is unavailable")
 

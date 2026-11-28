@@ -350,7 +350,9 @@ async def test_control_commands_use_structured_parameters(client) -> None:
 async def test_audio_switch_is_sent_as_a_number(client) -> None:
     """The device refuses true/false and accepts 1/0."""
     client._request_bytes = AsyncMock(return_value=b"")
-    await client.async_set_audio_switch("/SystemSettings/audioSettings/a/setX", True)
+    await client.async_set_audio_switch(
+        {"set_path": "/SystemSettings/audioSettings/a/setX"}, True
+    )
     assert client._request_bytes.await_args.args[1] == {"switch": 1}
 
 
@@ -362,6 +364,176 @@ def test_volume_cap_applies_to_xlr_outputs_only(client, tag, expected) -> None:
     """-35 dB is raw 130 on the 0..200 scale."""
     playback = {"volumeData": {"volumeTag": tag, "maxVolume": 200}}
     assert client.volume_cap(playback) == expected
+
+
+def _boot_setting() -> dict:
+    """Return the analog start-up volume as the DMP-A6 lists it."""
+    titles = ["Default", "-5 dB", "-25 dB", "-35 dB", "-45 dB"]
+    return {
+        "guard": "boot",
+        "title": "Boot",
+        "set_path": "/SystemSettings/audioSettings/x/setAnalogBootVolume",
+        "current": 1,
+        "options": [{"index": i, "title": title} for i, title in enumerate(titles)],
+    }
+
+
+def _limit_setting(position: int = 45) -> dict:
+    """Return the analog volume limit; position 45 is -35 dB."""
+    return {
+        "guard": "limit",
+        "set_path": "/SystemSettings/audioSettings/x/setPhoneMaxVolumeLimit",
+        "params": {"tag": "audio_analog_volume_control"},
+        "param": "index",
+        "current": position,
+        "min": -80.0,
+        "max": 0.0,
+        "offset": -80.0,
+        "scale": 1.0,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("unlocked", "position"), [(False, 45), (True, 55)])
+async def test_volume_limit_cannot_pass_what_is_allowed(
+    client, unlocked, position
+) -> None:
+    """Asking for 0 dB gives -35 dB, or -25 dB once confirmed, never more."""
+    client.volume_unlocked = unlocked
+    client._request_bytes = AsyncMock(return_value=b"")
+    await client.async_set_audio_number(_limit_setting(), 0)
+    assert client._request_bytes.await_args.args[1]["index"] == position
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1, 2])
+async def test_unsafe_boot_volume_is_refused_even_unlocked(client, index) -> None:
+    """Start-up volumes above -35 dB and unknown entries are never sent."""
+    client.volume_unlocked = True
+    client._request_bytes = AsyncMock(return_value=b"")
+    with pytest.raises(api.EversoloVolumeBlockedError):
+        await client.async_set_audio_option(_boot_setting(), index)
+    client._request_bytes.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_passthrough_can_only_be_turned_off(client) -> None:
+    """Passthrough outputs at full level."""
+    setting = {"guard": "passthrough", "set_path": "/SystemSettings/a/setP"}
+    client._request_bytes = AsyncMock(return_value=b"")
+    with pytest.raises(api.EversoloVolumeBlockedError):
+        await client.async_set_audio_switch(setting, True)
+    client._request_bytes.assert_not_awaited()
+    await client.async_set_audio_switch(setting, False)
+    assert client._request_bytes.await_args.args[1] == {"switch": 0}
+
+
+@pytest.mark.asyncio
+async def test_settings_raised_on_the_device_are_brought_back(client) -> None:
+    """Limit, start-up volume and passthrough changed on screen are undone."""
+    client._request_bytes = AsyncMock(return_value=b"")
+    passthrough = {
+        "guard": "passthrough",
+        "current": True,
+        "set_path": "/SystemSettings/a/setP",
+    }
+    settings = {"a": _limit_setting(80), "b": _boot_setting(), "c": passthrough}
+    assert await client.async_enforce_volume_settings(settings)
+    sent = [call.args[1] for call in client._request_bytes.await_args_list]
+    assert sent == [
+        {"tag": "audio_analog_volume_control", "index": 45},
+        {"index": 3},
+        {"switch": 0},
+    ]
+    client._request_bytes.reset_mock()
+    quiet = {"a": _limit_setting(30), "b": {**_boot_setting(), "current": 4}}
+    assert not await client.async_enforce_volume_settings(quiet)
+    client._request_bytes.assert_not_awaited()
+
+
+def test_only_analog_volume_commands_are_guarded(client) -> None:
+    """The digital limit stays free; factory reset is never accepted."""
+    guard = client._volume_guard
+    path = "/SystemSettings/audioSettings/x/setPhoneMaxVolumeLimit"
+    analog = {"tag": "audio_analog_volume_control"}
+    digital = {"tag": "audio_digital_volume_control"}
+    assert guard({"set_path": path, "params": analog}) == "limit"
+    assert guard({"set_path": path, "params": digital}) is None
+    assert guard({"set_path": "/SystemSettings/a/setVolumePassthrough"}) == (
+        "passthrough"
+    )
+    for url in (
+        "/SystemSettings/geneicSettings/factoryReset",
+        "/SystemSettings/functionSettings/resetFactory",
+    ):
+        assert client._setting_command(url, "") is None
+
+
+def test_volume_step_follows_the_device(client) -> None:
+    """The step is read from the device, and assumed large when unknown."""
+    setting = {
+        "set_path": "/SystemSettings/a/setStupVolume",
+        "current": 1,
+        "options": [{"index": 0, "title": "0.5 dB"}, {"index": 1, "title": "1 dB"}],
+    }
+    assert client.volume_step_units({"s": setting}) == 2
+    assert client.volume_step_units({}) == 6
+
+
+@pytest.mark.asyncio
+async def test_settings_tree_is_walked(client) -> None:
+    """Submenus are followed; skipped and reset entries are not."""
+    answers = {
+        api.SETTINGS_TREE: {
+            "settings": [
+                {
+                    "items": [
+                        {
+                            "tag": "SettingsItemTagMenu",
+                            "title": "Menu",
+                            "url": "/SystemSettings/a/getMenu",
+                        },
+                        {
+                            "tag": "SettingsItemTagResetFactory",
+                            "url": "/SystemSettings/g/factoryReset",
+                        },
+                        {
+                            "tag": "SettingsItemTagVUMode",
+                            "url": "/SystemSettings/d/getVUModeList",
+                        },
+                    ]
+                }
+            ]
+        },
+        "/SystemSettings/a/getMenu": {
+            "items": [
+                {"tag": "L", "title": "List", "url": "/SystemSettings/a/getList"},
+                {
+                    "tag": "S",
+                    "title": "Switch",
+                    "url": "/SystemSettings/a/setS?switch=",
+                    "switchStatus": False,
+                },
+            ]
+        },
+        "/SystemSettings/a/getList": {
+            "url": "/SystemSettings/a/setList?index=",
+            "currentIndex": 0,
+            "data": [{"index": 0, "title": "One"}],
+        },
+    }
+
+    async def answer(path, params=None):
+        if path not in answers:
+            raise api.EversoloApiClientResponseError("803")
+        return answers[path]
+
+    client._request_json = answer
+    settings = await client.async_get_audio_settings()
+    assert {item["name"]: item["kind"] for item in settings.values()} == {
+        "Menu - List": "select",
+        "Menu - Switch": "switch",
+    }
 
 
 def _sub_item(query: str, **fields) -> dict:

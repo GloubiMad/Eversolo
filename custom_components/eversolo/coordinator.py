@@ -9,10 +9,11 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, CONF_URL
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.device_registry import format_mac
+from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 from wakeonlan import send_magic_packet
 from yarl import URL
@@ -39,6 +40,9 @@ from .const import (
     POWER_DOWN_SETTLE,
     SETTINGS_UPDATE_INTERVAL,
     TOLERATED_FAILED_POLLS,
+    UNLOCK_CONFIRM_TIMEOUT,
+    XLR_MAX_VOLUME_DB,
+    XLR_UNLOCKED_VOLUME_DB,
     WOL_PORTS,
 )
 from .dlna import RENDERER_SEARCH_TARGETS
@@ -65,6 +69,9 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._failed_polls = 0
         self._power_down_at: float | None = None
         self.last_realtime_update = None
+        # 0: nothing asked, 1 and 2: waiting for that confirmation.
+        self.unlock_step = 0
+        self._cancel_unlock_timeout = None
         super().__init__(
             hass=hass,
             logger=LOGGER,
@@ -201,6 +208,7 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._settings_data
             )
             self._settings_refresh_at = now + SETTINGS_UPDATE_INTERVAL
+            await self._async_enforce_volume_settings()
 
         self.last_realtime_update = dt_util.utcnow()
         return {"music_control_state": playback, **self._settings_data}
@@ -227,6 +235,86 @@ class EversoloDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             LOGGER.error("Could not lower the Eversolo volume: %s", err)
             return
         playback["volumeData"] = {**volume, "currenttVolume": cap}
+
+    async def _async_enforce_volume_settings(self) -> None:
+        """Keep the device's own volume settings within what is allowed."""
+        settings = self._settings_data.get("audio_settings") or {}
+        try:
+            changed = await self.client.async_enforce_volume_settings(settings)
+        except EversoloApiClientError as err:
+            LOGGER.error("Could not protect the Eversolo volume settings: %s", err)
+            return
+        if changed:
+            # Read the corrected values on the next poll.
+            self._settings_refresh_at = 0
+
+    @callback
+    def _set_unlock_step(self, step: int) -> None:
+        """Move the confirmation sequence, restarting its time limit."""
+        if self._cancel_unlock_timeout:
+            self._cancel_unlock_timeout()
+            self._cancel_unlock_timeout = None
+        self.unlock_step = step
+        if step:
+
+            @callback
+            def expire(_now) -> None:
+                self._cancel_unlock_timeout = None
+                self._set_unlock_step(0)
+
+            self._cancel_unlock_timeout = async_call_later(
+                self.hass, UNLOCK_CONFIRM_TIMEOUT, expire
+            )
+        self.async_update_listeners()
+
+    @callback
+    def cancel_unlock_request(self) -> None:
+        """Forget a pending request."""
+        self._set_unlock_step(0)
+
+    async def async_advance_unlock(self, step: int) -> None:
+        """Request the higher volume (step 0), then confirm it twice (1, 2)."""
+        if self.client.volume_unlocked or step != self.unlock_step:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="unlock_out_of_order"
+            )
+        if step < 2:
+            self._set_unlock_step(step + 1)
+            return
+        self._set_unlock_step(0)
+        self.client.volume_unlocked = True
+        try:
+            await self._async_write_volume_limit(XLR_UNLOCKED_VOLUME_DB)
+        except (EversoloApiClientError, HomeAssistantError):
+            self.client.volume_unlocked = False
+            raise
+        LOGGER.warning(
+            "Eversolo volume unlocked up to %s dB", XLR_UNLOCKED_VOLUME_DB
+        )
+        await self.async_refresh_settings()
+
+    async def async_lock_volume(self) -> None:
+        """Return to the normal limit and bring the volume back under it."""
+        self.client.volume_unlocked = False
+        self._set_unlock_step(0)
+        # Volume first: it matters even if the limit cannot be written.
+        playback = await self.client.async_get_music_control_state()
+        await self._async_enforce_volume_cap(playback)
+        await self._async_write_volume_limit(XLR_MAX_VOLUME_DB)
+        await self.async_refresh_settings()
+
+    async def _async_write_volume_limit(self, decibels: float) -> None:
+        """Set the device's own analog volume limit."""
+        settings = await self.client.async_get_audio_settings()
+        limit = next(
+            (item for item in settings.values() if item.get("guard") == "limit"),
+            None,
+        )
+        if limit is None:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="volume_limit_missing"
+            )
+        await self.client.async_set_audio_number(limit, decibels)
 
     async def async_refresh_settings(self) -> None:
         """Force settings to refresh after a command changes them."""
