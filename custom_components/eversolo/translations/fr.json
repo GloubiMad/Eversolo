@@ -67,6 +67,9 @@
       "display": { "name": "Écran" },
       "knob": { "name": "Molette" }
     },
+    "sensor": {
+      "buffer_margin": { "name": "Marge du tampon" }
+    },
     "select": {
       "knob_color": { "name": "Couleur de la molette" },
       "output_mode": { "name": "Sortie audio" },

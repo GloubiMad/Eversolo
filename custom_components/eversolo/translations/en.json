@@ -67,6 +67,9 @@
       "display": { "name": "Display" },
       "knob": { "name": "Knob" }
     },
+    "sensor": {
+      "buffer_margin": { "name": "Buffer margin" }
+    },
     "select": {
       "knob_color": { "name": "Knob color" },
       "output_mode": { "name": "Audio output" },

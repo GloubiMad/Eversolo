@@ -19,7 +19,7 @@
   "requirements": [
     "wakeonlan>=3.3.0"
   ],
-  "version": "1.3.2",
+  "version": "1.3.3",
   "zeroconf": [
     "_eversolo._tcp.local."
   ]

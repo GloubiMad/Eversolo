@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.3
+
+- Add a "Buffer margin" diagnostic sensor: buffer position minus playback position. It is unknown while the device reports no buffer position.
+
 ## 1.3.2
 
 - Pushing the volume slider past the cap now moves it back, starts the request for the higher volume and shows a notification. The two confirmations are still required.
