@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.4
+
+- Raise the normal analog cap from -35 dB to -30 dB. -25 dB still needs the two confirmations, and the start-up volume stays at -35 dB or lower. The limit set on the device is not raised automatically: press "Volume: back to -30 dB" once.
+
 ## 1.3.3
 
 - Add a "Buffer margin" diagnostic sensor: buffer position minus playback position. It is unknown while the device reports no buffer position.

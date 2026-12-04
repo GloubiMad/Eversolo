@@ -15,6 +15,7 @@ from yarl import URL
 from .const import (
     LOGGER,
     VOLUME_UNITS_PER_DB,
+    XLR_BOOT_VOLUME_DB,
     XLR_MAX_VOLUME_DB,
     XLR_UNLOCKED_VOLUME_DB,
 )
@@ -695,7 +696,7 @@ class EversoloApiClient:
             option
             for option in options
             if (level := _decibels(option["title"])) is not None
-            and level <= XLR_MAX_VOLUME_DB
+            and level <= XLR_BOOT_VOLUME_DB
         ]
 
     def allowed_maximum(self, setting: Mapping[str, Any]) -> float:
@@ -775,7 +776,7 @@ class EversoloApiClient:
                     )
                 )
                 is not None
-                and level > XLR_MAX_VOLUME_DB
+                and level > XLR_BOOT_VOLUME_DB
             ):
                 safest = max(
                     self.allowed_options(setting),

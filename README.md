@@ -6,7 +6,7 @@
 
 A local-first Home Assistant integration for Eversolo streamers, DACs, transports, and amplifiers.
 
-This is the GloubiMad fork of [TheFab21/Eversolo](https://github.com/TheFab21/Eversolo). It adds the whole device settings tree and an analog volume lock (-35 dB, or -25 dB after a double confirmation).
+This is the GloubiMad fork of [TheFab21/Eversolo](https://github.com/TheFab21/Eversolo). It adds the whole device settings tree and an analog volume lock (-30 dB, or -25 dB after a double confirmation; start-up volume -35 dB at most).
 
 TheFab21's fork modernizes the original [hchris1/Eversolo](https://github.com/hchris1/Eversolo) project with a richer media player, capability-driven controls, lower API load, diagnostics, discovery, translations, and local-library browsing.
 

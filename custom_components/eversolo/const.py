@@ -27,7 +27,9 @@ WOL_PORTS = (9517, 9)
 
 # Highest volume allowed while the XLR output is in use: it may feed a power
 # amplifier with no volume control of its own.
-XLR_MAX_VOLUME_DB = -35.0
+XLR_MAX_VOLUME_DB = -30.0
+# Highest start-up volume: stays below the normal cap.
+XLR_BOOT_VOLUME_DB = -35.0
 # Reached only after a double confirmation, and never exceeded.
 XLR_UNLOCKED_VOLUME_DB = -25.0
 # Each confirmation must follow the previous step within this many seconds.

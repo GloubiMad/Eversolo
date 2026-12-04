@@ -358,10 +358,10 @@ async def test_audio_switch_is_sent_as_a_number(client) -> None:
 
 @pytest.mark.parametrize(
     ("tag", "expected"),
-    [("XLR", 130), ("XLRRCA", 130), ("RCA", None), ("", None)],
+    [("XLR", 140), ("XLRRCA", 140), ("RCA", None), ("", None)],
 )
 def test_volume_cap_applies_to_xlr_outputs_only(client, tag, expected) -> None:
-    """-35 dB is raw 130 on the 0..200 scale."""
+    """-30 dB is raw 140 on the 0..200 scale."""
     playback = {"volumeData": {"volumeTag": tag, "maxVolume": 200}}
     assert client.volume_cap(playback) == expected
 
@@ -394,11 +394,11 @@ def _limit_setting(position: int = 45) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("unlocked", "position"), [(False, 45), (True, 55)])
+@pytest.mark.parametrize(("unlocked", "position"), [(False, 50), (True, 55)])
 async def test_volume_limit_cannot_pass_what_is_allowed(
     client, unlocked, position
 ) -> None:
-    """Asking for 0 dB gives -35 dB, or -25 dB once confirmed, never more."""
+    """Asking for 0 dB gives -30 dB, or -25 dB once confirmed, never more."""
     client.volume_unlocked = unlocked
     client._request_bytes = AsyncMock(return_value=b"")
     await client.async_set_audio_number(_limit_setting(), 0)
@@ -441,7 +441,7 @@ async def test_settings_raised_on_the_device_are_brought_back(client) -> None:
     assert await client.async_enforce_volume_settings(settings)
     sent = [call.args[1] for call in client._request_bytes.await_args_list]
     assert sent == [
-        {"tag": "audio_analog_volume_control", "index": 45},
+        {"tag": "audio_analog_volume_control", "index": 50},
         {"index": 3},
         {"switch": 0},
     ]

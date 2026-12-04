@@ -52,7 +52,7 @@
       "volume_unlock_request": { "name": "Volume -25 dB : demander" },
       "volume_unlock_confirm_1": { "name": "Volume -25 dB : confirmation 1" },
       "volume_unlock_confirm_2": { "name": "Volume -25 dB : confirmation 2" },
-      "volume_lock": { "name": "Volume : revenir à -35 dB" },
+      "volume_lock": { "name": "Volume : revenir à -30 dB" },
       "cycle_screen_mode": { "name": "Changer l’affichage VU" },
       "cycle_screen_mode_spectrum": { "name": "Changer l’affichage du spectre" },
       "power_off": { "name": "Éteindre" },
